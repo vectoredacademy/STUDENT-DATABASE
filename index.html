@@ -248,6 +248,10 @@
 
             <form onsubmit="handleAdminLogin(event)" class="space-y-4">
                 <div>
+                    <label class="block text-xs font-semibold uppercase tracking-wider text-slate-300 mb-2">Username</label>
+                    <input type="text" id="adminUsernameInput" value="admin" autocomplete="username" required class="w-full px-4 py-3 bg-slate-900 border border-slate-700 rounded-xl text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500">
+                </div>
+                <div>
                     <label class="block text-xs font-semibold uppercase tracking-wider text-slate-300 mb-2">Admin Password</label>
                     <div class="relative">
                         <span class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
@@ -424,7 +428,9 @@
 
                         <div>
                             <label class="block text-xs font-semibold uppercase tracking-wider text-slate-300 mb-1">Official Logo Image Link (URL)</label>
-                            <input type="url" id="inputUniLogo" required placeholder="https://..." class="w-full px-3.5 py-2.5 bg-slate-900 border border-slate-700 rounded-xl text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500">
+                            <input type="url" id="inputUniLogo" placeholder="https://... or upload an image below" class="w-full px-3.5 py-2.5 bg-slate-900 border border-slate-700 rounded-xl text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500">
+                            <input type="file" id="inputUniLogoFile" accept="image/png,image/jpeg,image/webp,image/gif" class="mt-2 w-full text-xs text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-700 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-white hover:file:bg-slate-600">
+                            <p class="text-[10px] text-slate-500 mt-1">Optional image upload (PNG, JPG, WEBP, GIF; max 2 MB). A direct image URL also works.</p>
                         </div>
 
                         <div class="sm:col-span-2 flex justify-end space-x-3 pt-2">
@@ -974,8 +980,10 @@
             }
         }
 
+        // Authentication contract intentionally matches the working SIMULATIONS dashboard.
         async function handleAdminLogin(e) {
             e.preventDefault();
+            const username = document.getElementById('adminUsernameInput').value.trim() || 'admin';
             const enteredPass = document.getElementById('adminPasswordInput').value;
             const errEl = document.getElementById('authErrorMsg');
             const btn = document.getElementById('adminLoginBtn');
@@ -983,6 +991,7 @@
             const btnSpinner = document.getElementById('loginBtnSpinner');
 
             errEl.classList.add('hidden');
+            errEl.innerText = '';
             btn.disabled = true;
             btnText.innerText = "Authenticating...";
             btnSpinner.classList.remove('hidden');
@@ -990,21 +999,30 @@
             try {
                 const response = await postBackend({
                     action: 'adminLogin',
+                    username: username,
                     password: enteredPass
                 });
 
-                if (response && response.success && response.sessionToken) {
-                    adminSessionToken = response.sessionToken;
+                // Same response contract as SIMULATIONS: status=success and data.token.
+                if (response && response.status === 'success' && response.data && response.data.token) {
+                    adminSessionToken = response.data.token;
                     sessionStorage.setItem('vectored_admin_token', adminSessionToken);
+
+                    const sessionIsValid = await verifyAdminSession();
+                    if (!sessionIsValid) {
+                        adminSessionToken = null;
+                        sessionStorage.removeItem('vectored_admin_token');
+                        throw new Error('The login was accepted, but session verification failed. Check that both dashboards use the same Apps Script deployment.');
+                    }
+
                     closeAuthModal();
                     openAdminDashboard();
                 } else {
-                    errEl.innerText = (response && response.message) || "Authentication failed. Incorrect password.";
-                    errEl.classList.remove('hidden');
+                    throw new Error((response && response.message) || 'Authentication rejected. Check the username and password.');
                 }
             } catch (err) {
-                console.error('Login error:', err);
-                errEl.innerText = "Unable to connect to verification server. Please try again.";
+                console.error('Admin login error:', err);
+                errEl.innerText = err.message || 'Unable to complete admin sign-in. Please try again.';
                 errEl.classList.remove('hidden');
             } finally {
                 btn.disabled = false;
@@ -1018,10 +1036,12 @@
             try {
                 const res = await postBackend({
                     action: 'verifyAdminSession',
-                    sessionToken: adminSessionToken
+                    authToken: adminSessionToken
                 });
-                return Boolean(res && res.valid);
+                // Exact validity contract used by SIMULATIONS.
+                return Boolean(res && res.status === 'success' && res.code === 'SESSION_VALID');
             } catch (e) {
+                console.error('Admin session verification failed:', e);
                 return false;
             }
         }
@@ -1048,11 +1068,36 @@
             showNotification("Logged Out", "You have successfully signed out of the admin portal.");
         }
 
-        function openAdminDashboard() {
+        async function openAdminDashboard() {
             document.getElementById('adminDashboardModal').classList.remove('hidden');
             populateAdminDropdowns();
             renderAdminTables();
             loadFunnelInputs();
+            await refreshTrustAdminData();
+        }
+
+        async function refreshTrustAdminData() {
+            try {
+                const response = await fetch(APP_CONFIG.WEB_APP_URL + '?action=getPublicData&_=' + Date.now(), { cache: 'no-store' });
+                if (!response.ok) throw new Error('Cloud data request failed (' + response.status + ').');
+                const data = await response.json();
+                if (!data || data.success !== true || !Array.isArray(data.students) || !Array.isArray(data.universities)) {
+                    throw new Error((data && data.message) || 'The backend returned an invalid Student Trust data response.');
+                }
+                appData.students = data.students;
+                appData.universities = data.universities;
+                appData.config = data.config || {};
+                saveLocalCache();
+                populateAdminDropdowns();
+                renderAdminTables();
+                loadFunnelInputs();
+                renderDashboard();
+                return true;
+            } catch (error) {
+                console.error('Admin data refresh failed:', error);
+                showNotification('Cloud Data Not Loaded', error.message || 'Unable to load records from Google Sheets.', true);
+                return false;
+            }
         }
 
         function closeAdminDashboard() {
@@ -1074,7 +1119,15 @@
 
         function populateAdminDropdowns() {
             const select = document.getElementById('inputStudentSchool');
+            if (!select) return;
             select.innerHTML = '';
+            if (!Array.isArray(appData.universities) || appData.universities.length === 0) {
+                const empty = document.createElement('option');
+                empty.value = '';
+                empty.textContent = 'Add a university first';
+                select.appendChild(empty);
+                return;
+            }
             appData.universities.forEach(uni => {
                 const opt = document.createElement('option');
                 opt.value = uni.name;
@@ -1148,32 +1201,19 @@
                 course: document.getElementById('inputStudentCourse').value.trim(),
                 feedback: document.getElementById('inputStudentFeedback').value.trim()
             };
-
             const btn = document.getElementById('saveStudentBtn');
             btn.disabled = true;
-
-            const res = await postBackend({
-                action: 'saveStudent',
-                sessionToken: adminSessionToken,
-                student: studentRecord
-            });
-
-            btn.disabled = false;
-
-            if (res && res.success) {
-                if (id) {
-                    const idx = appData.students.findIndex(s => s.id === id);
-                    if (idx !== -1) appData.students[idx] = studentRecord;
-                } else {
-                    appData.students.unshift(studentRecord);
-                }
-                saveLocalCache();
+            try {
+                const res = await postBackend({ action: 'saveStudent', authToken: adminSessionToken, student: studentRecord });
+                if (!res || res.success !== true) throw new Error((res && res.message) || 'The server did not confirm saving this student.');
+                await refreshTrustAdminData();
                 resetStudentForm();
-                renderAdminTables();
-                renderDashboard();
-                showNotification("Success", "Student record successfully saved and synchronized to cloud.");
-            } else {
-                showNotification("Sync Failed", (res && res.message) || "Unable to save student to database.", true);
+                showNotification('Success', 'Student record saved to Google Sheets.');
+            } catch (err) {
+                console.error('Student save failed:', err);
+                showNotification('Save Failed', err.message || 'Unable to save student record.', true);
+            } finally {
+                btn.disabled = false;
             }
         }
 
@@ -1200,61 +1240,65 @@
         }
 
         async function deleteStudent(id) {
-            if (!confirm("Are you sure you want to permanently delete this student record?")) return;
-
-            const res = await postBackend({
-                action: 'deleteStudent',
-                sessionToken: adminSessionToken,
-                studentId: id
-            });
-
-            if (res && res.success) {
-                appData.students = appData.students.filter(s => s.id !== id);
-                saveLocalCache();
-                renderAdminTables();
-                renderDashboard();
-                showNotification("Deleted", "Student record removed from database.");
-            } else {
-                showNotification("Error", (res && res.message) || "Failed to delete student from cloud.", true);
+            if (!confirm('Are you sure you want to permanently delete this student record?')) return;
+            try {
+                const res = await postBackend({ action: 'deleteStudent', authToken: adminSessionToken, studentId: id });
+                if (!res || res.success !== true) throw new Error((res && res.message) || 'The server did not confirm deletion.');
+                await refreshTrustAdminData();
+                showNotification('Deleted', 'Student record deletion synchronized with Google Sheets.');
+            } catch (err) {
+                console.error('Student delete failed:', err);
+                showNotification('Delete Failed', err.message || 'Failed to delete student record.', true);
             }
         }
 
         // University CRUD Actions
+        async function uploadUniversityLogoIfSelected() {
+            const fileInput = document.getElementById('inputUniLogoFile');
+            const file = fileInput && fileInput.files && fileInput.files[0];
+            if (!file) return document.getElementById('inputUniLogo').value.trim();
+            const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+            if (!allowed.includes(file.type)) throw new Error('Please upload a PNG, JPG, WEBP, or GIF image.');
+            if (file.size > 2 * 1024 * 1024) throw new Error('Image is larger than 2 MB. Please compress it and try again.');
+            const dataUrl = await new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result || ''));
+                reader.onerror = () => reject(new Error('Could not read the selected image.'));
+                reader.readAsDataURL(file);
+            });
+            const res = await postBackend({
+                action: 'uploadTrustImage', authToken: adminSessionToken,
+                fileName: file.name, mimeType: file.type, dataUrl: dataUrl
+            });
+            if (!res || res.success !== true || !res.data || !res.data.url) {
+                throw new Error((res && res.message) || 'Image upload was not confirmed by the server.');
+            }
+            return res.data.url;
+        }
+
         async function saveUniversityEntry(e) {
             e.preventDefault();
             const id = document.getElementById('editUniId').value;
-            const uniRecord = {
-                id: id || ('uni-' + Date.now()),
-                name: document.getElementById('inputUniName').value.trim(),
-                logo: document.getElementById('inputUniLogo').value.trim()
-            };
-
             const btn = document.getElementById('saveUniBtn');
             btn.disabled = true;
-
-            const res = await postBackend({
-                action: 'saveUniversity',
-                sessionToken: adminSessionToken,
-                university: uniRecord
-            });
-
-            btn.disabled = false;
-
-            if (res && res.success) {
-                if (id) {
-                    const idx = appData.universities.findIndex(u => u.id === id);
-                    if (idx !== -1) appData.universities[idx] = uniRecord;
-                } else {
-                    appData.universities.push(uniRecord);
-                }
-                saveLocalCache();
+            try {
+                const logoUrl = await uploadUniversityLogoIfSelected();
+                const uniRecord = {
+                    id: id || ('uni-' + Date.now()),
+                    name: document.getElementById('inputUniName').value.trim(),
+                    logo: logoUrl
+                };
+                if (!uniRecord.logo) throw new Error('Enter an image URL or choose an image file to upload.');
+                const res = await postBackend({ action: 'saveUniversity', authToken: adminSessionToken, university: uniRecord });
+                if (!res || res.success !== true) throw new Error((res && res.message) || 'The server did not confirm saving this institution.');
+                await refreshTrustAdminData();
                 resetUniForm();
-                populateAdminDropdowns();
-                renderAdminTables();
-                renderDashboard();
-                showNotification("Success", "Institution successfully saved to database.");
-            } else {
-                showNotification("Error", (res && res.message) || "Failed to save university.", true);
+                showNotification('Success', 'Institution and logo saved to Google Sheets.');
+            } catch (err) {
+                console.error('University save failed:', err);
+                showNotification('Save Failed', err.message || 'Failed to save institution.', true);
+            } finally {
+                btn.disabled = false;
             }
         }
 
@@ -1271,6 +1315,8 @@
 
         function resetUniForm() {
             document.getElementById('uniForm').reset();
+            const logoFile = document.getElementById('inputUniLogoFile');
+            if (logoFile) logoFile.value = '';
             document.getElementById('editUniId').value = '';
             document.getElementById('uniFormTitle').innerText = "Add New University / School";
             document.getElementById('cancelUniEditBtn').classList.add('hidden');
@@ -1279,30 +1325,21 @@
         async function deleteUniversity(id) {
             const uni = appData.universities.find(u => u.id === id);
             if (uni) {
-                const used = appData.students.some(s => s.school.toLowerCase() === uni.name.toLowerCase());
+                const used = appData.students.some(s => String(s.school || '').toLowerCase() === String(uni.name || '').toLowerCase());
                 if (used) {
-                    showNotification("Action Blocked", `"${uni.name}" is referenced by active student records. Reassign those students before removing this institution.`, true);
+                    showNotification('Action Blocked', `"${uni.name}" is referenced by student records. Reassign those students before removing this institution.`, true);
                     return;
                 }
             }
-
             if (!confirm(`Delete institution "${uni ? uni.name : ''}"?`)) return;
-
-            const res = await postBackend({
-                action: 'deleteUniversity',
-                sessionToken: adminSessionToken,
-                universityId: id
-            });
-
-            if (res && res.success) {
-                appData.universities = appData.universities.filter(u => u.id !== id);
-                saveLocalCache();
-                populateAdminDropdowns();
-                renderAdminTables();
-                renderDashboard();
-                showNotification("Deleted", "Institution removed from database.");
-            } else {
-                showNotification("Error", (res && res.message) || "Could not delete institution.", true);
+            try {
+                const res = await postBackend({ action: 'deleteUniversity', authToken: adminSessionToken, universityId: id });
+                if (!res || res.success !== true) throw new Error((res && res.message) || 'The server did not confirm deletion.');
+                await refreshTrustAdminData();
+                showNotification('Deleted', 'Institution deletion synchronized with Google Sheets.');
+            } catch (err) {
+                console.error('University delete failed:', err);
+                showNotification('Delete Failed', err.message || 'Could not delete institution.', true);
             }
         }
 
@@ -1315,7 +1352,7 @@
 
             const res = await postBackend({
                 action: 'saveFunnelConfig',
-                sessionToken: adminSessionToken,
+                authToken: adminSessionToken,
                 config: {
                     packageMatcherUrl: matcherUrl,
                     freeTrialUrl: trialUrl
@@ -1360,7 +1397,7 @@
 
             const res = await postBackend({
                 action: 'changeAdminPassword',
-                sessionToken: adminSessionToken,
+                authToken: adminSessionToken,
                 currentPassword: currentPass,
                 newPassword: newPass
             });
@@ -1392,16 +1429,22 @@
         async function postBackend(data) {
             setSyncStatus('syncing', 'Syncing Cloud...');
             try {
+                const payload = Object.assign({}, data);
+                if (adminSessionToken && payload.action !== 'adminLogin' && payload.action !== 'trackEvent') {
+                    payload.authToken = payload.authToken || payload.sessionToken || payload.token || adminSessionToken;
+                }
                 const response = await fetch(APP_CONFIG.WEB_APP_URL, {
                     method: 'POST',
                     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                    body: JSON.stringify(data)
+                    body: JSON.stringify(payload)
                 });
+                if (!response.ok) throw new Error('Backend HTTP error ' + response.status + '.');
                 const result = await response.json();
-                setSyncStatus('synced', 'Cloud Synced');
+                if (result && result.success === true) setSyncStatus('synced', 'Cloud Synced');
+                else setSyncStatus('error', 'Cloud Request Failed');
                 return result;
             } catch (err) {
-                console.error("Backend request failed:", err);
+                console.error('Backend request failed:', err);
                 setSyncStatus('error', 'Cloud Disconnected');
                 throw err;
             }
